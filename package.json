@@ -1,0 +1,21 @@
+{
+  "name": "agente-pagespeed",
+  "version": "1.0.0",
+  "private": false,
+  "type": "module",
+  "description": "Agente de auditoria PageSpeed com encaminhamento objetivo para LLM",
+  "scripts": {
+    "run": "node src/agente-pagespeed.mjs",
+    "check": "node --check src/agente-pagespeed.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "pagespeed",
+    "lighthouse",
+    "llm",
+    "automation"
+  ],
+  "license": "MIT"
+}
