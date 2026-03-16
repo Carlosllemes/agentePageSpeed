@@ -5,6 +5,8 @@ import path from 'node:path'
 
 const CATEGORIES = ['performance', 'accessibility', 'best-practices', 'seo']
 const DEFAULT_THRESHOLD = 95
+const DEFAULT_MODEL = process.env.OPENAI_MODEL || 'gpt-4.1-mini'
+const DEFAULT_LLM_OUTPUT = 'json'
 
 function parseArgs(argv) {
   const args = {
@@ -12,8 +14,11 @@ function parseArgs(argv) {
     strategy: 'both',
     threshold: DEFAULT_THRESHOLD,
     noLlm: false,
-    model: process.env.OPENAI_MODEL || 'gpt-4.1-mini',
+    model: DEFAULT_MODEL,
     outputDir: 'saidas/pagespeed',
+    llmOutput: DEFAULT_LLM_OUTPUT,
+    preserveVideoQuality: true,
+    targetRepo: process.env.TARGET_REPO || '',
   }
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -52,8 +57,25 @@ function parseArgs(argv) {
       continue
     }
 
+    if (arg === '--llm-output') {
+      args.llmOutput = argv[index + 1] || args.llmOutput
+      index += 1
+      continue
+    }
+
+    if (arg === '--target-repo') {
+      args.targetRepo = argv[index + 1] || args.targetRepo
+      index += 1
+      continue
+    }
+
     if (arg === '--no-llm') {
       args.noLlm = true
+      continue
+    }
+
+    if (arg === '--allow-video-quality-loss') {
+      args.preserveVideoQuality = false
       continue
     }
   }
@@ -64,15 +86,18 @@ function parseArgs(argv) {
 function getUsage() {
   return [
     'Uso:',
-    '  node src/agente-pagespeed.mjs --url https://exemplo.com [--strategy both] [--threshold 95] [--model gpt-4.1-mini]',
+    '  node src/agente-pagespeed.mjs --url https://exemplo.com [--strategy both] [--threshold 95]',
     '',
     'Opcoes:',
-    '  --url        URL a ser auditada (obrigatorio)',
-    '  --strategy   mobile | desktop | both (padrao: both)',
-    '  --threshold  score minimo para considerar aprovado (padrao: 95)',
-    '  --no-llm     executa apenas a coleta do PageSpeed sem consulta a LLM',
-    '  --model      modelo da LLM (padrao: OPENAI_MODEL ou gpt-4.1-mini)',
-    '  --output-dir pasta de saida para relatorios (padrao: saidas/pagespeed)',
+    '  --url                        URL a ser auditada (obrigatorio)',
+    '  --strategy                   mobile | desktop | both (padrao: both)',
+    '  --threshold                  score minimo para considerar aprovado (padrao: 95)',
+    '  --no-llm                     executa apenas coleta do PageSpeed sem consulta a LLM',
+    '  --model                      modelo da LLM (padrao: OPENAI_MODEL ou gpt-4.1-mini)',
+    '  --llm-output                 json | markdown (padrao: json)',
+    '  --target-repo                repositorio alvo para contexto da resposta',
+    '  --allow-video-quality-loss   permite recomendacoes agressivas de reducao de qualidade de video',
+    '  --output-dir                 pasta de saida para relatorios (padrao: saidas/pagespeed)',
   ].join('\n')
 }
 
@@ -94,6 +119,14 @@ function resolveStrategies(strategy) {
   }
 
   throw new Error('Estrategia invalida. Use mobile, desktop ou both.')
+}
+
+function resolveLlmOutput(llmOutput) {
+  if (llmOutput === 'json' || llmOutput === 'markdown') {
+    return llmOutput
+  }
+
+  throw new Error('Valor invalido para --llm-output. Use json ou markdown.')
 }
 
 function getPageSpeedApiKey() {
@@ -143,6 +176,40 @@ function extractFailingAudits(pageSpeedResponse, limit = 15) {
     }))
 }
 
+function extractHeavyResources(pageSpeedResponse, limit = 10) {
+  const items = pageSpeedResponse?.lighthouseResult?.audits?.['network-requests']?.details?.items
+
+  if (!Array.isArray(items)) {
+    return []
+  }
+
+  return items
+    .map((item) => ({
+      url: item.url || 'N/A',
+      transferSize: typeof item.transferSize === 'number' ? item.transferSize : 0,
+      resourceType: item.resourceType || 'other',
+      mimeType: item.mimeType || 'unknown',
+      isVideo: isVideoResource(item),
+    }))
+    .sort((left, right) => right.transferSize - left.transferSize)
+    .slice(0, limit)
+}
+
+function isVideoResource(resource) {
+  const url = typeof resource.url === 'string' ? resource.url.toLowerCase() : ''
+  const mimeType = typeof resource.mimeType === 'string' ? resource.mimeType.toLowerCase() : ''
+  const resourceType = typeof resource.resourceType === 'string' ? resource.resourceType.toLowerCase() : ''
+
+  return (
+    url.includes('.mp4') ||
+    url.includes('.webm') ||
+    url.includes('.m3u8') ||
+    url.includes('.mpd') ||
+    mimeType.includes('video') ||
+    resourceType === 'media'
+  )
+}
+
 function isBelowThreshold(scores, threshold) {
   return Object.values(scores).some((score) => score === null || score < threshold)
 }
@@ -174,12 +241,31 @@ function formatScore(score) {
   return String(score)
 }
 
-function buildDeterministicReport({ url, threshold, runs }) {
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) {
+    return 'N/A'
+  }
+
+  if (bytes < 1024) {
+    return `${bytes} B`
+  }
+
+  const kib = bytes / 1024
+  if (kib < 1024) {
+    return `${kib.toFixed(1)} KiB`
+  }
+
+  const mib = kib / 1024
+  return `${mib.toFixed(2)} MiB`
+}
+
+function buildDeterministicReport({ url, threshold, runs, preserveVideoQuality }) {
   const lines = []
   lines.push('# Relatorio objetivo de PageSpeed')
   lines.push('')
   lines.push(`URL: ${url}`)
   lines.push(`Threshold: ${threshold}`)
+  lines.push(`Preservar qualidade de video: ${preserveVideoQuality ? 'sim' : 'nao'}`)
   lines.push('')
 
   for (const run of runs) {
@@ -200,41 +286,119 @@ function buildDeterministicReport({ url, threshold, runs }) {
     }
 
     lines.push('')
+    lines.push('### Recursos mais pesados')
+
+    if (run.heavyResources.length === 0) {
+      lines.push('- Sem dados de recursos de rede nesta execucao.')
+    } else {
+      for (const resource of run.heavyResources) {
+        const marker = resource.isVideo ? ' [video]' : ''
+        lines.push(`- ${formatBytes(resource.transferSize)} | ${resource.resourceType}${marker} | ${resource.url}`)
+      }
+    }
+
+    lines.push('')
   }
 
   lines.push('## Proximo passo')
   lines.push('- Enviar este relatorio para a LLM com foco em correcoes de alto impacto e baixo risco.')
+  lines.push('- Se houver video pesado, otimizar entrega sem reduzir qualidade perceptivel.')
 
   return `${lines.join('\n')}\n`
 }
 
-function buildLlmPrompt({ url, threshold, runs }) {
+function buildLlmPrompt({ url, threshold, runs, llmOutput, preserveVideoQuality, targetRepo }) {
   const compactRuns = runs.map((run) => ({
     strategy: run.strategy,
     scores: run.scores,
     belowThreshold: isBelowThreshold(run.scores, threshold),
     failingAudits: run.failingAudits,
+    heavyResources: run.heavyResources,
   }))
 
+  const videoGuidance = preserveVideoQuality
+    ? [
+        'Para qualquer recomendacao envolvendo video, preservar qualidade visual perceptivel.',
+        'Nao reduzir resolucao ou frame rate como primeira opcao.',
+        'Preferir estrategias de entrega: codec mais eficiente (AV1/VP9) com fallback MP4, preload metadata, poster adequado e stream adaptativo (HLS/DASH) quando cabivel.',
+        'Quando sugerir reencode, incluir criterio de validacao de qualidade (ex.: SSIM >= 0.98 ou VMAF >= 95).',
+      ]
+    : ['Pode incluir reducao de qualidade de video se justificar ganho expressivo de performance.']
+
+  const baseSystem = [
+    'Voce e um especialista em performance web, SEO e acessibilidade.',
+    'Responda em portugues do Brasil.',
+    'Seja claro, objetivo e assertivo.',
+    'Priorize orientacoes que possam ser executadas por um agente de codigo (Codex) no repositorio alvo.',
+    'Nao invente dados: use apenas as evidencias recebidas.',
+    ...videoGuidance,
+  ].join(' ')
+
+  const repoHint = targetRepo ? `Repositorio alvo: ${targetRepo}` : 'Repositorio alvo: nao informado'
+
+  if (llmOutput === 'markdown') {
+    return {
+      system: baseSystem,
+      user: [
+        'Analise o diagnostico de PageSpeed abaixo e gere um plano pratico para correcoes no codigo.',
+        repoHint,
+        'Formato obrigatorio da resposta (Markdown):',
+        '1) Resumo Executivo (maximo 5 linhas)',
+        '2) Prioridades Criticas (lista ordenada por impacto)',
+        '3) Correcoes de Codigo Recomendadas (com orientacao tecnica objetiva e referencia de arquivo quando possivel)',
+        '4) Checklist de Validacao apos correcoes',
+        '5) Riscos e cuidados',
+        '',
+        'Dados de entrada (JSON):',
+        JSON.stringify({ url, threshold, runs: compactRuns }, null, 2),
+      ].join('\n'),
+    }
+  }
+
   return {
-    system: [
-      'Voce e um especialista em performance web, SEO e acessibilidade.',
-      'Responda em portugues do Brasil.',
-      'Seja claro, objetivo e assertivo.',
-      'Priorize orientacoes que possam ser executadas por um agente de codigo (Codex) no repositorio alvo.',
-      'Nao invente dados: use apenas as evidencias recebidas.',
-    ].join(' '),
+    system: `${baseSystem} Retorne estritamente JSON valido, sem markdown e sem texto fora do JSON.`,
     user: [
-      'Analise o diagnostico de PageSpeed abaixo e gere um plano pratico para correcoes no codigo.',
-      'Formato obrigatorio da resposta (Markdown):',
-      '1) Resumo Executivo (maximo 5 linhas)',
-      '2) Prioridades Criticas (lista ordenada por impacto)',
-      '3) Correcoes de Codigo Recomendadas (com orientacao tecnica objetiva)',
-      '4) Checklist de Validacao apos correcoes',
-      '5) Riscos e cuidados',
+      'Gere um plano codex-ready para aplicar patch no repositorio alvo com base no diagnostico.',
+      repoHint,
+      'Retorne exatamente no schema JSON abaixo:',
+      '{',
+      '  "resumo_executivo": "string",',
+      '  "alvo": {',
+      '    "url": "string",',
+      '    "threshold": 95,',
+      '    "preservar_qualidade_video": true',
+      '  },',
+      '  "prioridades": [',
+      '    {',
+      '      "id": "P1",',
+      '      "titulo": "string",',
+      '      "impacto": "alto|medio|baixo",',
+      '      "evidencias": ["audit_id ou recurso"]',
+      '    }',
+      '  ],',
+      '  "acoes_codex": [',
+      '    {',
+      '      "id": "A1",',
+      '      "prioridade": "P1",',
+      '      "tipo": "codigo|media|infra|qa",',
+      '      "arquivos_alvo": ["caminho/arquivo"],',
+      '      "objetivo": "string",',
+      '      "mudancas_objetivas": ["instrucoes diretas para patch"],',
+      '      "comandos_validacao": ["comandos shell"],',
+      '      "criterio_aceite": "string"',
+      '    }',
+      '  ],',
+      '  "checklist_pos_merge": ["string"],',
+      '  "riscos": ["string"]',
+      '}',
+      'Regras obrigatorias:',
+      '- Ordene as acoes por impacto e baixo risco primeiro.',
+      '- Referencie arquivos quando houver indicios claros.',
+      '- Em acoes de video, preserve qualidade perceptivel e priorize estrategia de entrega.',
+      '- Nao inclua texto fora do JSON.',
       '',
       'Dados de entrada (JSON):',
-      JSON.stringify({ url, threshold, runs: compactRuns }, null, 2),
+      JSON.stringify({ url, threshold, preserveVideoQuality, runs: compactRuns }, null, 2),
     ].join('\n'),
   }
 }
@@ -279,7 +443,86 @@ async function askOpenAi({ model, prompt }) {
   return content.trim()
 }
 
-async function saveOutputs({ outputDir, timestamp, summary, llmResponse }) {
+function extractJsonFromText(content) {
+  const trimmed = content.trim()
+
+  try {
+    return JSON.parse(trimmed)
+  } catch {
+    // segue fluxo
+  }
+
+  const fencedMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i)
+  if (fencedMatch?.[1]) {
+    try {
+      return JSON.parse(fencedMatch[1].trim())
+    } catch {
+      // segue fluxo
+    }
+  }
+
+  const firstBrace = trimmed.indexOf('{')
+  const lastBrace = trimmed.lastIndexOf('}')
+
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const probableJson = trimmed.slice(firstBrace, lastBrace + 1)
+    try {
+      return JSON.parse(probableJson)
+    } catch {
+      return null
+    }
+  }
+
+  return null
+}
+
+function codexPlanToMarkdown(codexPlan) {
+  const lines = []
+
+  lines.push('# Plano codex-ready (LLM)')
+  lines.push('')
+  lines.push(`## Resumo`)
+  lines.push(codexPlan.resumo_executivo || 'N/A')
+  lines.push('')
+
+  lines.push('## Prioridades')
+  for (const priority of codexPlan.prioridades || []) {
+    lines.push(`- ${priority.id}: ${priority.titulo} (impacto: ${priority.impacto})`)
+  }
+  lines.push('')
+
+  lines.push('## Acoes para patch')
+  for (const action of codexPlan.acoes_codex || []) {
+    lines.push(`### ${action.id} - ${action.prioridade} - ${action.tipo}`)
+    lines.push(`- Objetivo: ${action.objetivo}`)
+    lines.push(`- Arquivos alvo: ${(action.arquivos_alvo || []).join(', ') || 'N/A'}`)
+    lines.push('- Mudancas objetivas:')
+    for (const change of action.mudancas_objetivas || []) {
+      lines.push(`  - ${change}`)
+    }
+    lines.push('- Validacao:')
+    for (const command of action.comandos_validacao || []) {
+      lines.push(`  - \`${command}\``)
+    }
+    lines.push(`- Criterio de aceite: ${action.criterio_aceite || 'N/A'}`)
+    lines.push('')
+  }
+
+  lines.push('## Checklist pos-merge')
+  for (const item of codexPlan.checklist_pos_merge || []) {
+    lines.push(`- ${item}`)
+  }
+  lines.push('')
+
+  lines.push('## Riscos')
+  for (const risk of codexPlan.riscos || []) {
+    lines.push(`- ${risk}`)
+  }
+
+  return `${lines.join('\n')}\n`
+}
+
+async function saveOutputs({ outputDir, timestamp, summary, llmResponse, llmOutput }) {
   await mkdir(outputDir, { recursive: true })
 
   const rawPath = path.join(outputDir, `pagespeed-resumo-${timestamp}.json`)
@@ -287,12 +530,42 @@ async function saveOutputs({ outputDir, timestamp, summary, llmResponse }) {
   await writeFile(rawPath, `${JSON.stringify(summary, null, 2)}\n`, 'utf8')
   await writeFile(latestRawPath, `${JSON.stringify(summary, null, 2)}\n`, 'utf8')
 
-  if (llmResponse) {
-    const llmPath = path.join(outputDir, `llm-analise-${timestamp}.md`)
-    const latestLlmPath = path.join(outputDir, 'llm-analise-latest.md')
-    await writeFile(llmPath, `${llmResponse}\n`, 'utf8')
-    await writeFile(latestLlmPath, `${llmResponse}\n`, 'utf8')
+  if (!llmResponse) {
+    return { codexPlan: null }
   }
+
+  const llmRawPath = path.join(outputDir, `llm-resposta-${timestamp}.txt`)
+  const llmRawLatestPath = path.join(outputDir, 'llm-resposta-latest.txt')
+  await writeFile(llmRawPath, `${llmResponse}\n`, 'utf8')
+  await writeFile(llmRawLatestPath, `${llmResponse}\n`, 'utf8')
+
+  if (llmOutput === 'json') {
+    const codexPlan = extractJsonFromText(llmResponse)
+
+    if (!codexPlan) {
+      return { codexPlan: null }
+    }
+
+    const planPath = path.join(outputDir, `codex-plano-${timestamp}.json`)
+    const latestPlanPath = path.join(outputDir, 'codex-plano-latest.json')
+    await writeFile(planPath, `${JSON.stringify(codexPlan, null, 2)}\n`, 'utf8')
+    await writeFile(latestPlanPath, `${JSON.stringify(codexPlan, null, 2)}\n`, 'utf8')
+
+    const planMarkdown = codexPlanToMarkdown(codexPlan)
+    const planMarkdownPath = path.join(outputDir, `codex-plano-${timestamp}.md`)
+    const latestPlanMarkdownPath = path.join(outputDir, 'codex-plano-latest.md')
+    await writeFile(planMarkdownPath, planMarkdown, 'utf8')
+    await writeFile(latestPlanMarkdownPath, planMarkdown, 'utf8')
+
+    return { codexPlan }
+  }
+
+  const llmMarkdownPath = path.join(outputDir, `llm-analise-${timestamp}.md`)
+  const latestLlmMarkdownPath = path.join(outputDir, 'llm-analise-latest.md')
+  await writeFile(llmMarkdownPath, `${llmResponse}\n`, 'utf8')
+  await writeFile(latestLlmMarkdownPath, `${llmResponse}\n`, 'utf8')
+
+  return { codexPlan: null }
 }
 
 async function main() {
@@ -308,6 +581,7 @@ async function main() {
     throw new Error('Threshold invalido. Use valor entre 0 e 100.')
   }
 
+  const llmOutput = resolveLlmOutput(args.llmOutput)
   const url = normalizeUrl(args.url)
   const strategies = resolveStrategies(args.strategy)
   const pageSpeedApiKey = getPageSpeedApiKey()
@@ -320,6 +594,7 @@ async function main() {
       rawResponse,
       scores: extractScores(rawResponse),
       failingAudits: extractFailingAudits(rawResponse),
+      heavyResources: extractHeavyResources(rawResponse),
     })
   }
 
@@ -328,31 +603,60 @@ async function main() {
     url,
     strategy: args.strategy,
     threshold: args.threshold,
+    llmOutput,
+    preserveVideoQuality: args.preserveVideoQuality,
+    targetRepo: args.targetRepo,
     runs: runs.map((run) => ({
       strategy: run.strategy,
       scores: run.scores,
       belowThreshold: isBelowThreshold(run.scores, args.threshold),
       failingAudits: run.failingAudits,
+      heavyResources: run.heavyResources,
     })),
-    deterministicReport: buildDeterministicReport({ url, threshold: args.threshold, runs }),
+    deterministicReport: buildDeterministicReport({
+      url,
+      threshold: args.threshold,
+      runs,
+      preserveVideoQuality: args.preserveVideoQuality,
+    }),
   }
 
   let llmResponse = null
   if (!args.noLlm) {
-    const prompt = buildLlmPrompt({ url, threshold: args.threshold, runs })
+    const prompt = buildLlmPrompt({
+      url,
+      threshold: args.threshold,
+      runs,
+      llmOutput,
+      preserveVideoQuality: args.preserveVideoQuality,
+      targetRepo: args.targetRepo,
+    })
     llmResponse = await askOpenAi({ model: args.model, prompt })
   }
 
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-')
   const outputDir = path.resolve(process.cwd(), args.outputDir)
-  await saveOutputs({ outputDir, timestamp, summary, llmResponse })
+  const { codexPlan } = await saveOutputs({ outputDir, timestamp, summary, llmResponse, llmOutput })
 
   console.log(summary.deterministicReport)
 
   if (llmResponse) {
-    console.log('\n---\n')
-    console.log('# Resposta da LLM\n')
-    console.log(llmResponse)
+    if (llmOutput === 'json' && !codexPlan) {
+      console.log('\n---\n')
+      console.log('# Aviso')
+      console.log('A LLM foi solicitada para JSON, mas a resposta nao foi parseada com sucesso.')
+      console.log('Consulte o arquivo llm-resposta-latest.txt para analise manual.')
+    }
+
+    if (codexPlan) {
+      console.log('\n---\n')
+      console.log('# Plano codex-ready gerado')
+      console.log('Arquivo principal: saidas/pagespeed/codex-plano-latest.json')
+    } else {
+      console.log('\n---\n')
+      console.log('# Resposta da LLM\n')
+      console.log(llmResponse)
+    }
   }
 }
 

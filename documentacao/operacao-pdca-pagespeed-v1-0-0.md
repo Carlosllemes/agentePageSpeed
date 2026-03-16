@@ -1,6 +1,7 @@
 # Operacao PDCA - agentePageSpeed (v1.0.0)
 
 Data: 2026-03-15
+Status em 2026-03-15: substituido pela versao v1.0.1 (`operacao-pdca-pagespeed-v1-0-1.md`).
 
 ## Contexto
 Este projeto existe para executar auditorias em qualquer dominio/repositorio sob demanda e devolver orientacao clara para correcoes tecnicas.

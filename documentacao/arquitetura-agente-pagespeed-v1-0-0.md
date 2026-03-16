@@ -1,6 +1,7 @@
 # Arquitetura - agentePageSpeed (v1.0.0)
 
 Data: 2026-03-15
+Status em 2026-03-15: substituido pela versao v1.0.1 (`arquitetura-agente-pagespeed-v1-0-1.md`).
 
 ## Objetivo do sistema
 Fornecer um agente reutilizavel para auditoria de dominios via API PageSpeed e producao de diagnostico tecnico com linguagem executavel por LLM e por agente de codigo.
