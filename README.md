@@ -27,6 +27,10 @@ PAGESPEED_API_KEY="SUA_CHAVE" npm run run -- --url https://exemplo.com --strateg
 - `--target-repo <owner/repo>` para contexto de resposta
 - `--allow-video-quality-loss` para liberar recomendacoes agressivas de compressao
 
+## Compatibilidade de modelo LLM
+- O agente tenta `v1/responses` primeiro e, se necessario, faz fallback para `v1/chat/completions`.
+- Isso permite usar modelos como `gpt-5.2-codex` sem trocar endpoint manualmente.
+
 ## Saidas
 Arquivos em `saidas/pagespeed/`:
 - `pagespeed-resumo-<timestamp>.json`

@@ -403,15 +403,64 @@ function buildLlmPrompt({ url, threshold, runs, llmOutput, preserveVideoQuality,
   }
 }
 
-async function askOpenAi({ model, prompt }) {
-  const apiKey = process.env.OPENAI_API_KEY
-  if (!apiKey) {
-    throw new Error('Defina OPENAI_API_KEY para consulta a LLM. Use --no-llm se quiser apenas coleta da API.')
+function extractResponseApiText(responsePayload) {
+  if (typeof responsePayload?.output_text === 'string' && responsePayload.output_text.trim()) {
+    return responsePayload.output_text.trim()
   }
 
-  const baseUrl = process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1'
-  const endpoint = `${baseUrl.replace(/\/$/, '')}/chat/completions`
+  const output = Array.isArray(responsePayload?.output) ? responsePayload.output : []
 
+  for (const block of output) {
+    const contents = Array.isArray(block?.content) ? block.content : []
+    for (const item of contents) {
+      const text = item?.text
+      if (typeof text === 'string' && text.trim()) {
+        return text.trim()
+      }
+    }
+  }
+
+  return null
+}
+
+async function callResponsesApi({ endpoint, apiKey, model, prompt }) {
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model,
+      input: [
+        {
+          role: 'system',
+          content: [{ type: 'input_text', text: prompt.system }],
+        },
+        {
+          role: 'user',
+          content: [{ type: 'input_text', text: prompt.user }],
+        },
+      ],
+    }),
+  })
+
+  const responseText = await response.text()
+  if (!response.ok) {
+    throw new Error(`RESPONSES_API_ERROR_${response.status}: ${responseText}`)
+  }
+
+  const parsed = JSON.parse(responseText)
+  const content = extractResponseApiText(parsed)
+
+  if (!content) {
+    throw new Error('RESPONSES_API_EMPTY_CONTENT')
+  }
+
+  return content
+}
+
+async function callChatCompletionsApi({ endpoint, apiKey, model, prompt }) {
   const response = await fetch(endpoint, {
     method: 'POST',
     headers: {
@@ -430,17 +479,52 @@ async function askOpenAi({ model, prompt }) {
 
   const responseText = await response.text()
   if (!response.ok) {
-    throw new Error(`LLM API erro ${response.status}: ${responseText}`)
+    throw new Error(`CHAT_COMPLETIONS_API_ERROR_${response.status}: ${responseText}`)
   }
 
   const parsed = JSON.parse(responseText)
   const content = parsed?.choices?.[0]?.message?.content
 
   if (!content || typeof content !== 'string') {
-    throw new Error('Resposta da LLM veio sem conteudo textual.')
+    throw new Error('CHAT_COMPLETIONS_API_EMPTY_CONTENT')
   }
 
   return content.trim()
+}
+
+async function askOpenAi({ model, prompt }) {
+  const apiKey = process.env.OPENAI_API_KEY
+  if (!apiKey) {
+    throw new Error('Defina OPENAI_API_KEY para consulta a LLM. Use --no-llm se quiser apenas coleta da API.')
+  }
+
+  const baseUrl = process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1'
+  const normalizedBase = baseUrl.replace(/\/$/, '')
+  const responsesEndpoint = `${normalizedBase}/responses`
+  const chatCompletionsEndpoint = `${normalizedBase}/chat/completions`
+
+  try {
+    return await callResponsesApi({
+      endpoint: responsesEndpoint,
+      apiKey,
+      model,
+      prompt,
+    })
+  } catch (responsesError) {
+    const responseMessage = responsesError instanceof Error ? responsesError.message : String(responsesError)
+
+    try {
+      return await callChatCompletionsApi({
+        endpoint: chatCompletionsEndpoint,
+        apiKey,
+        model,
+        prompt,
+      })
+    } catch (chatError) {
+      const chatMessage = chatError instanceof Error ? chatError.message : String(chatError)
+      throw new Error(`LLM API falhou em responses e chat/completions. responses: ${responseMessage} | chat: ${chatMessage}`)
+    }
+  }
 }
 
 function extractJsonFromText(content) {
